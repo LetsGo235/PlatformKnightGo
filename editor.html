@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>HK-Like Level Editor (Load + Spikes)</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: #050816;
+      color: #fff;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: flex;
+      flex-direction: column;
+    }
+
+    #toolbar {
+      padding: 8px 12px;
+      background: #111827;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+    }
+
+    #toolbar button {
+      border: 1px solid #4b5563;
+      background: #1f2937;
+      color: #e5e7eb;
+      padding: 4px 8px;
+      cursor: pointer;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+
+    #toolbar button.active {
+      border-color: #a855f7;
+      background: #312e81;
+    }
+
+    #toolbar span.label {
+      color: #9ca3af;
+      margin-right: 4px;
+    }
+
+    #editor-container {
+      flex: 1;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 8px;
+      overflow: auto;
+    }
+
+    canvas {
+      background: #020617;
+      border: 1px solid #1f2937;
+      image-rendering: pixelated;
+    }
+
+    #hint {
+      padding: 4px 12px 8px;
+      font-size: 12px;
+      color: #9ca3af;
+    }
+
+    #loadFile {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <span class="label">Mode:</span>
+    <button id="mode-tiles" data-mode="tiles" class="active">Tiles</button>
+    <button id="mode-enemies" data-mode="enemies">Enemies</button>
+    <button id="mode-player" data-mode="player">Player</button>
+
+    <span class="label" style="margin-left:16px;">Tile:</span>
+    <button id="tile-empty" data-tile="0" class="active">Empty</button>
+    <button id="tile-solid" data-tile="1">Solid</button>
+    <button id="tile-spike" data-tile="2">Spike</button>
+
+    <button id="load" style="margin-left:auto;">Load mapData.js</button>
+    <button id="download">Download mapData.js</button>
+    <input type="file" id="loadFile" accept=".js" />
+  </div>
+
+  <div id="editor-container">
+    <canvas id="editorCanvas"></canvas>
+  </div>
+
+  <div id="hint">
+    Left click to edit. Tiles: grey = solid, dark red = spikes. Player = cyan, Enemies = magenta.
+    <br />
+    Load: pick an existing <code>mapData.js</code> exported by this editor or using the same schema.
+  </div>
+
+  <script>
+    // --- CONFIG --------------------------------------------------------------
+    let rows = 14;
+    let cols = 60;
+    const cellSize = 24;      // editor visual cell size
+    const levelTileSize = 48; // in-game TILE_SIZE
+
+    const canvas = document.getElementById("editorCanvas");
+    const ctx = canvas.getContext("2d");
+
+    function resizeCanvasToGrid() {
+      canvas.width = cols * cellSize;
+      canvas.height = rows * cellSize;
+    }
+    resizeCanvasToGrid();
+
+    function createEmptyTiles(r, c) {
+      const arr = [];
+      for (let y = 0; y < r; y++) {
+        const row = [];
+        for (let x = 0; x < c; x++) {
+          row.push(0);
+        }
+        arr.push(row);
+      }
+      return arr;
+    }
+
+    // Data
+    let tiles = createEmptyTiles(rows, cols);
+    let enemies = [];
+    let player = { col: 4, row: rows - 2 };
+
+    // Modes
+    let currentMode = "tiles"; // tiles | enemies | player
+    let currentTile = 0;       // 0 empty, 1 solid, 2 spike
+    let mouseDown = false;
+
+    // --- UI MODE SWITCHING ---------------------------------------------------
+    const modeButtons = document.querySelectorAll("[data-mode]");
+    modeButtons.forEach(btn => {
+      btn.addEventListener("click", () => {
+        modeButtons.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentMode = btn.dataset.mode;
+      });
+    });
+
+    const tileButtons = document.querySelectorAll("[data-tile]");
+    tileButtons.forEach(btn => {
+      btn.addEventListener("click", () => {
+        tileButtons.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentTile = parseInt(btn.dataset.tile, 10);
+      });
+    });
+
+    document.getElementById("download").addEventListener("click", () => {
+      downloadMapData();
+    });
+
+    const loadButton = document.getElementById("load");
+    const loadFileInput = document.getElementById("loadFile");
+
+    loadButton.addEventListener("click", () => {
+      loadFileInput.click();
+    });
+
+    loadFileInput.addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          loadMapFromText(reader.result);
+        } catch (err) {
+          console.error(err);
+          alert("Failed to load mapData.js. Make sure it was exported by this editor or matches the schema.");
+        }
+      };
+      reader.readAsText(file);
+    });
+
+    // --- INPUT HANDLING ------------------------------------------------------
+    canvas.addEventListener("mousedown", (e) => {
+      mouseDown = true;
+      handlePaint(e);
+    });
+
+    canvas.addEventListener("mousemove", (e) => {
+      if (mouseDown) handlePaint(e);
+    });
+
+    window.addEventListener("mouseup", () => {
+      mouseDown = false;
+    });
+
+    function handlePaint(e) {
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+
+      const c = Math.floor(x / cellSize);
+      const r = Math.floor(y / cellSize);
+
+      if (c < 0 || c >= cols || r < 0 || r >= rows) return;
+
+      if (currentMode === "tiles") {
+        tiles[r][c] = currentTile;
+      } else if (currentMode === "enemies") {
+        const idx = enemies.findIndex(en => en.row === r && en.col === c);
+        if (idx >= 0) {
+          enemies.splice(idx, 1); // toggle off
+        } else {
+          enemies.push({ col: c, row: r });
+        }
+      } else if (currentMode === "player") {
+        player.col = c;
+        player.row = r;
+      }
+
+      draw();
+    }
+
+    // --- DRAWING -------------------------------------------------------------
+    function draw() {
+      ctx.fillStyle = "#020617";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Tiles
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const tile = tiles[r][c];
+          const x = c * cellSize;
+          const y = r * cellSize;
+
+          if (tile === 1) {
+            // Solid
+            ctx.fillStyle = (r + c) % 2 ? "#222831" : "#31363f";
+            ctx.fillRect(x, y, cellSize, cellSize);
+          } else if (tile === 2) {
+            // Spikes
+            ctx.fillStyle = "#111827";
+            ctx.fillRect(x, y, cellSize, cellSize);
+
+            ctx.fillStyle = "#f97373";
+            const teeth = 3;
+            const toothWidth = cellSize / teeth;
+            for (let i = 0; i < teeth; i++) {
+              ctx.beginPath();
+              const tx = x + i * toothWidth;
+              const ty = y + cellSize;
+              ctx.moveTo(tx, ty);
+              ctx.lineTo(tx + toothWidth / 2, y + cellSize * 0.35);
+              ctx.lineTo(tx + toothWidth, ty);
+              ctx.closePath();
+              ctx.fill();
+            }
+          }
+        }
+      }
+
+      // Grid
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+      ctx.lineWidth = 1;
+      for (let r = 0; r <= rows; r++) {
+        ctx.beginPath();
+        ctx.moveTo(0, r * cellSize);
+        ctx.lineTo(cols * cellSize, r * cellSize);
+        ctx.stroke();
+      }
+      for (let c = 0; c <= cols; c++) {
+        ctx.beginPath();
+        ctx.moveTo(c * cellSize, 0);
+        ctx.lineTo(c * cellSize, rows * cellSize);
+        ctx.stroke();
+      }
+
+      // Player
+      ctx.fillStyle = "#22d3ee";
+      const px = player.col * cellSize + 4;
+      const py = player.row * cellSize + 4;
+      ctx.fillRect(px, py, cellSize - 8, cellSize - 8);
+
+      // Enemies
+      ctx.fillStyle = "#e879f9";
+      for (const en of enemies) {
+        const ex = en.col * cellSize + 4;
+        const ey = en.row * cellSize + 4;
+        ctx.fillRect(ex, ey, cellSize - 8, cellSize - 8);
+      }
+    }
+
+    draw();
+
+    // --- EXPORT --------------------------------------------------------------
+    function downloadMapData() {
+      const levelData = {
+        tileSize: levelTileSize,
+        rows,
+        cols,
+        tiles,
+        player,
+        enemies
+      };
+
+      const js = "const LEVEL_DATA = " + JSON.stringify(levelData, null, 2) + ";\n";
+      const blob = new Blob([js], { type: "application/javascript" });
+      const url = URL.createObjectURL(blob);
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "mapData.js";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+
+      URL.revokeObjectURL(url);
+    }
+
+    // --- LOAD EXISTING mapData.js -------------------------------------------
+    function loadMapFromText(text) {
+      // Expect: const LEVEL_DATA = { ... };
+      let src = text;
+
+      const idx = src.indexOf("const LEVEL_DATA");
+      if (idx !== -1) {
+        src = src.slice(idx);
+        const eqIdx = src.indexOf("=");
+        if (eqIdx !== -1) {
+          src = src.slice(eqIdx + 1);
+        }
+      }
+
+      src = src.trim();
+
+      // Remove trailing semicolon if exists
+      if (src.endsWith(";")) {
+        src = src.slice(0, -1);
+      }
+
+      const data = JSON.parse(src);
+
+      rows = data.rows || rows;
+      cols = data.cols || cols;
+      tiles = data.tiles || createEmptyTiles(rows, cols);
+      enemies = data.enemies || [];
+      player = data.player || { col: 4, row: rows - 2 };
+
+      resizeCanvasToGrid();
+      draw();
+    }
+  </script>
+</body>
+</html>

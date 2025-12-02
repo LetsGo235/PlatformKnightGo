@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Hollow-Like Prototype (Pogo + Spikes)</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      image-rendering: pixelated;
+      background: #050816;
+    }
+
+    #info {
+      position: fixed;
+      left: 10px;
+      top: 10px;
+      color: #fff;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      text-shadow: 0 1px 2px #000;
+      z-index: 10;
+      pointer-events: none;
+    }
+  </style>
+
+  <!-- Level + enemy + tile data -->
+  <script src="mapData.js"></script>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <div id="info">
+    Move: Arrow keys / A,D &nbsp;|&nbsp;
+    Jump: Space / W / ↑ &nbsp;|&nbsp;
+    Attack: J or Z &nbsp;|&nbsp;
+    Down Pogo: Hold ↓ / S + Attack in air
+  </div>
+
+  <script>
+    (() => {
+      // --- BASIC SETUP -------------------------------------------------------
+      if (typeof LEVEL_DATA === "undefined") {
+        alert("LEVEL_DATA not found. Make sure mapData.js is in the same folder.");
+        return;
+      }
+
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d");
+
+      const BASE_WIDTH = 960;
+      const BASE_HEIGHT = 540;
+
+      function resize() {
+        const scale = Math.min(
+          window.innerWidth / BASE_WIDTH,
+          window.innerHeight / BASE_HEIGHT
+        );
+        canvas.width = BASE_WIDTH;
+        canvas.height = BASE_HEIGHT;
+        canvas.style.width = BASE_WIDTH * scale + "px";
+        canvas.style.height = BASE_HEIGHT * scale + "px";
+      }
+      window.addEventListener("resize", resize);
+      resize();
+
+      window.addEventListener("keydown", (e) => {
+        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(e.code)) {
+          e.preventDefault();
+        }
+      }, { passive: false });
+
+      // --- TILE WORLD / DATA FROM LEVEL_DATA --------------------------------
+      const TILE_SIZE = LEVEL_DATA.tileSize || 48;
+      const WORLD_ROWS = LEVEL_DATA.rows;
+      const WORLD_COLS = LEVEL_DATA.cols;
+
+      // Tile IDs
+      const TILE_EMPTY = 0;
+      const TILE_SOLID = 1;
+      const TILE_SPIKE = 2; // hazard / pogo target
+
+      const level = LEVEL_DATA.tiles;
+
+      function isSolid(tileType) {
+        return tileType === TILE_SOLID;
+      }
+
+      function isSpike(tileType) {
+        return tileType === TILE_SPIKE;
+      }
+
+      const images = {};
+      function loadImage(key, src) {
+        const img = new Image();
+        img.src = src;
+        images[key] = img;
+      }
+
+      // Hook for future sprite sheets:
+      // loadImage("tiles", "tiles.png");
+
+      function getTile(c, r) {
+        if (r < 0 || r >= WORLD_ROWS || c < 0 || c >= WORLD_COLS) {
+          // Outside world treated as solid walls
+          return TILE_SOLID;
+        }
+        const row = level[r];
+        if (!row) return TILE_EMPTY;
+        return row[c] ?? TILE_EMPTY;
+      }
+
+      function drawTile(c, r, x, y) {
+        const tileType = level[r][c];
+        if (tileType === TILE_EMPTY) return;
+
+        // If you add a tilesheet, draw it here instead.
+
+        if (tileType === TILE_SOLID) {
+          ctx.fillStyle = (r + c) % 2 ? "#222831" : "#31363f";
+          ctx.fillRect(Math.floor(x), Math.floor(y), TILE_SIZE, TILE_SIZE);
+          ctx.strokeStyle = "#111";
+          ctx.strokeRect(Math.floor(x), Math.floor(y), TILE_SIZE, TILE_SIZE);
+        } else if (tileType === TILE_SPIKE) {
+          // Spikes: dark base + bright teeth
+          ctx.fillStyle = "#111827";
+          ctx.fillRect(Math.floor(x), Math.floor(y), TILE_SIZE, TILE_SIZE);
+
+          ctx.fillStyle = "#f97373";
+          const teeth = 3;
+          const toothWidth = TILE_SIZE / teeth;
+          for (let i = 0; i < teeth; i++) {
+            ctx.beginPath();
+            const tx = x + i * toothWidth;
+            const ty = y + TILE_SIZE;
+            ctx.moveTo(tx, ty);
+            ctx.lineTo(tx + toothWidth / 2, y + TILE_SIZE * 0.35);
+            ctx.lineTo(tx + toothWidth, ty);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+      }
+
+      // --- SOUND -------------------------------------------------------------
+      const sounds = {
+        jump: new Audio("https://actions.google.com/sounds/v1/cartoon/wood_plank_flicks.ogg"),
+        attack: new Audio("https://actions.google.com/sounds/v1/foley/swish_whoosh.ogg"),
+        hit: new Audio("https://actions.google.com/sounds/v1/cartoon/clang_and_wobble.ogg")
+      };
+
+      function playSound(audio) {
+        if (!audio) return;
+        const s = audio.cloneNode();
+        s.volume = 0.4;
+        s.play().catch(() => {});
+      }
+
+      // --- INPUT -------------------------------------------------------------
+      const keys = {};
+      window.addEventListener("keydown", (e) => {
+        keys[e.code] = true;
+      });
+      window.addEventListener("keyup", (e) => {
+        keys[e.code] = false;
+      });
+
+      // --- CAMERA (NOW X + Y) -----------------------------------------------
+      let camX = 0;
+      let camY = 0;
+
+      function updateCamera() {
+        const marginX = BASE_WIDTH * 0.3;
+        const marginY = BASE_HEIGHT * 0.3;
+
+        const playerCenterX = player.x + player.w / 2;
+        const playerCenterY = player.y + player.h / 2;
+
+        // Horizontal
+        if (playerCenterX - camX < marginX) {
+          camX = playerCenterX - marginX;
+        }
+        if (playerCenterX - camX > BASE_WIDTH - marginX) {
+          camX = playerCenterX - (BASE_WIDTH - marginX);
+        }
+
+        // Vertical
+        if (playerCenterY - camY < marginY) {
+          camY = playerCenterY - marginY;
+        }
+        if (playerCenterY - camY > BASE_HEIGHT - marginY) {
+          camY = playerCenterY - (BASE_HEIGHT - marginY);
+        }
+
+        const worldWidth = WORLD_COLS * TILE_SIZE;
+        const worldHeight = WORLD_ROWS * TILE_SIZE;
+
+        if (camX < 0) camX = 0;
+        if (camX > worldWidth - BASE_WIDTH) {
+          camX = Math.max(0, worldWidth - BASE_WIDTH);
+        }
+
+        if (camY < 0) camY = 0;
+        if (camY > worldHeight - BASE_HEIGHT) {
+          camY = Math.max(0, worldHeight - BASE_HEIGHT);
+        }
+      }
+
+      // --- PHYSICS -----------------------------------------------------------
+      const GRAVITY = 0.8;
+      const MOVE_ACCEL = 1.0;
+      const MOVE_MAX = 5;
+      const FRICTION = 0.8;
+      const JUMP_FORCE = -16;
+      const POGO_BOUNCE = -16;
+
+      function rectVsRect(a, b) {
+        return (
+          a.x < b.x + b.w &&
+          a.x + a.w > b.x &&
+          a.y < b.y + b.h &&
+          a.y + a.h > b.y
+        );
+      }
+
+      function resolveCollisions(entity) {
+        // Horizontal
+        entity.x += entity.vx;
+        let left = Math.floor(entity.x / TILE_SIZE);
+        let right = Math.floor((entity.x + entity.w - 1) / TILE_SIZE);
+        let top = Math.floor(entity.y / TILE_SIZE);
+        let bottom = Math.floor((entity.y + entity.h - 1) / TILE_SIZE);
+
+        for (let r = top; r <= bottom; r++) {
+          for (let c = left; c <= right; c++) {
+            const tileType = getTile(c, r);
+            if (isSolid(tileType)) {
+              if (entity.vx > 0) {
+                entity.x = c * TILE_SIZE - entity.w;
+              } else if (entity.vx < 0) {
+                entity.x = (c + 1) * TILE_SIZE;
+              }
+              entity.vx = 0;
+            }
+          }
+        }
+
+        // Vertical
+        entity.y += entity.vy;
+        left = Math.floor(entity.x / TILE_SIZE);
+        right = Math.floor((entity.x + entity.w - 1) / TILE_SIZE);
+        top = Math.floor(entity.y / TILE_SIZE);
+        bottom = Math.floor((entity.y + entity.h - 1) / TILE_SIZE);
+
+        entity.onGround = false;
+        for (let r = top; r <= bottom; r++) {
+          for (let c = left; c <= right; c++) {
+            const tileType = getTile(c, r);
+            if (isSolid(tileType)) {
+              if (entity.vy > 0) {
+                entity.y = r * TILE_SIZE - entity.h;
+                entity.vy = 0;
+                entity.onGround = true;
+              } else if (entity.vy < 0) {
+                entity.y = (r + 1) * TILE_SIZE;
+                entity.vy = 0;
+              }
+            }
+          }
+        }
+      }
+
+      // --- PLAYER ------------------------------------------------------------
+      const playerStart = LEVEL_DATA.player || { col: 4, row: 2 };
+
+      const player = {
+        _x: 0,
+        _y: 0,
+        w: 32,
+        h: TILE_SIZE,
+        vx: 0,
+        vy: 0,
+        onGround: false,
+        facing: 1,
+        maxHealth: 5,
+        health: 5,
+        invTime: 0,
+        attackTimer: 0,
+        attackCooldown: 0,
+        attackDir: "side",   // "side" or "down"
+        justPogoed: false,
+        get x() { return this._x; },
+        set x(v) { this._x = v; },
+        get y() { return this._y; },
+        set y(v) { this._y = v; }
+      };
+
+      // Init pos
+      player.x = playerStart.col * TILE_SIZE + (TILE_SIZE - player.w) / 2;
+      player.y = playerStart.row * TILE_SIZE + (TILE_SIZE - player.h);
+
+      function updatePlayer(dt) {
+        if (player.health <= 0) return;
+
+        // Reset pogo flag each frame
+        player.justPogoed = false;
+
+        // Horizontal movement
+        let move = 0;
+        if (keys["ArrowLeft"] || keys["KeyA"]) move -= 1;
+        if (keys["ArrowRight"] || keys["KeyD"]) move += 1;
+
+        if (move !== 0) {
+          player.vx += move * MOVE_ACCEL;
+          player.facing = move;
+          if (player.vx > MOVE_MAX) player.vx = MOVE_MAX;
+          if (player.vx < -MOVE_MAX) player.vx = -MOVE_MAX;
+        } else {
+          player.vx *= FRICTION;
+          if (Math.abs(player.vx) < 0.1) player.vx = 0;
+        }
+
+        // Jump
+        const jumpPressed = keys["Space"] || keys["ArrowUp"] || keys["KeyW"];
+        if (jumpPressed && player.onGround) {
+          player.vy = JUMP_FORCE;
+          player.onGround = false;
+          playSound(sounds.jump);
+        }
+
+        // Gravity
+        player.vy += GRAVITY;
+
+        // Collisions
+        resolveCollisions(player);
+
+        // Attack
+        if (player.attackCooldown > 0) player.attackCooldown -= dt;
+        if (player.attackTimer > 0) player.attackTimer -= dt;
+
+        const attackPressed = keys["KeyJ"] || keys["KeyZ"];
+        const downHeld = keys["ArrowDown"] || keys["KeyS"];
+
+        if (attackPressed && player.attackCooldown <= 0) {
+          // Decide direction: downward pogo vs side slash
+          if (!player.onGround && downHeld) {
+            player.attackDir = "down";
+          } else {
+            player.attackDir = "side";
+          }
+
+          player.attackTimer = 0.18;
+          player.attackCooldown = 0.32;
+          playSound(sounds.attack);
+        }
+
+        // I-frames
+        if (player.invTime > 0) {
+          player.invTime -= dt;
+          if (player.invTime < 0) player.invTime = 0;
+        }
+
+        // Fail-safe death
+        if (player.y > WORLD_ROWS * TILE_SIZE + 600 && player.health > 0) {
+          player.health = 0;
+        }
+      }
+
+      function drawPlayer() {
+        if (player.health <= 0) return;
+
+        const sx = player.x - camX;
+        const sy = player.y - camY;
+
+        ctx.save();
+        ctx.translate(Math.floor(sx + player.w / 2), Math.floor(sy + player.h / 2));
+        ctx.scale(player.facing, 1);
+
+        if (player.invTime > 0 && Math.floor(player.invTime * 15) % 2 === 0) {
+          ctx.globalAlpha = 0.4;
+        }
+
+        // Body
+        ctx.fillStyle = "#f5f5f5";
+        ctx.fillRect(-player.w / 2, -player.h / 2, player.w, player.h);
+
+        // Eyes
+        ctx.fillStyle = "#000";
+        ctx.fillRect(-player.w / 4, -player.h / 4, player.w / 8, player.h / 8);
+        ctx.fillRect(player.w / 8, -player.h / 4, player.w / 8, player.h / 8);
+
+        // Horn-ish vibe
+        ctx.fillStyle = "#f5f5f5";
+        ctx.fillRect(-player.w / 2, -player.h / 2 - 6, 8, 6);
+        ctx.fillRect(player.w / 2 - 8, -player.h / 2 - 6, 8, 6);
+
+        ctx.restore();
+
+        // Sword swing
+        if (player.attackTimer > 0) {
+          const t = player.attackTimer / 0.18;
+          const alpha = 0.2 + 0.8 * t;
+
+          ctx.globalAlpha = alpha;
+          ctx.fillStyle = "#f2f2f2";
+
+          if (player.attackDir === "side") {
+            const length = 40;
+            const height = 12;
+            const swingX = player.x - camX + (player.facing > 0 ? player.w : -length);
+            const swingY = player.y - camY + player.h / 2 - height / 2;
+            ctx.fillRect(Math.floor(swingX), Math.floor(swingY), length, height);
+          } else {
+            // Downward slash
+            const range = 40;
+            const width = player.w * 0.6;
+            const swingX = player.x - camX + (player.w - width) / 2;
+            const swingY = player.y - camY + player.h;
+            ctx.fillRect(
+              Math.floor(swingX),
+              Math.floor(swingY),
+              Math.floor(width),
+              range
+            );
+          }
+
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      // --- ENEMIES -----------------------------------------------------------
+      function createEnemyFromTile(col, row) {
+        const w = 32;
+        const h = TILE_SIZE;
+        const x = col * TILE_SIZE + (TILE_SIZE - w) / 2;
+        const y = row * TILE_SIZE + (TILE_SIZE - h);
+
+        return {
+          x,
+          y,
+          w,
+          h,
+          vx: -1.2,
+          vy: 0,
+          onGround: false,
+          facing: -1,
+          maxHealth: 3,
+          health: 3,
+          invTime: 0,
+          patrolMin: x - TILE_SIZE * 4,
+          patrolMax: x + TILE_SIZE * 4
+        };
+      }
+
+      const enemies = (LEVEL_DATA.enemies || []).map(e =>
+        createEnemyFromTile(e.col, e.row)
+      );
+
+      function updateEnemies(dt) {
+        for (const e of enemies) {
+          if (e.health <= 0) continue;
+
+          e.vx = e.facing * 1.2;
+          e.vy += GRAVITY;
+          resolveCollisions(e);
+
+          if (e.x < e.patrolMin) {
+            e.x = e.patrolMin;
+            e.facing = 1;
+          } else if (e.x > e.patrolMax) {
+            e.x = e.patrolMax;
+            e.facing = -1;
+          }
+
+          if (e.invTime > 0) {
+            e.invTime -= dt;
+            if (e.invTime < 0) e.invTime = 0;
+          }
+
+          // Contact damage
+          if (
+            player.health > 0 &&
+            e.health > 0 &&
+            player.invTime <= 0 &&
+            rectVsRect(player, e)
+          ) {
+            player.health -= 1;
+            player.invTime = 1.0;
+            player.vy = -8;
+            player.vx = 6 * (player.x < e.x ? -1 : 1);
+            playSound(sounds.hit);
+          }
+        }
+      }
+
+      // --- ATTACKS + POGO LOGIC ---------------------------------------------
+      function processAttacks() {
+        if (player.attackTimer <= 0) return;
+
+        if (player.attackDir === "down") {
+          handleDownwardAttack();
+        } else {
+          handleSideAttack();
+        }
+      }
+
+      function handleSideAttack() {
+        const range = 30;
+        const hitbox = {
+          x: player.x + (player.facing > 0 ? player.w : -range),
+          y: player.y + 8,
+          w: range,
+          h: player.h - 16
+        };
+
+        for (const e of enemies) {
+          if (e.health <= 0) continue;
+          if (e.invTime > 0) continue;
+          if (rectVsRect(hitbox, e)) {
+            e.health -= 1;
+            e.invTime = 0.4;
+            e.vx = 5 * player.facing;
+            e.vy = -6;
+            playSound(sounds.hit);
+          }
+        }
+      }
+
+      function handleDownwardAttack() {
+        const range = 40;
+        const hitbox = {
+          x: player.x + player.w * 0.2,
+          y: player.y + player.h,
+          w: player.w * 0.6,
+          h: range
+        };
+
+        let pogoTriggered = false;
+
+        // Hit enemies
+        for (const e of enemies) {
+          if (e.health <= 0) continue;
+          if (e.invTime > 0) continue;
+
+          if (rectVsRect(hitbox, e)) {
+            e.health -= 1;
+            e.invTime = 0.4;
+            e.vx = 4 * player.facing;
+            e.vy = 4; // knocked slightly downward
+            playSound(sounds.hit);
+            pogoTriggered = true;
+            break;
+          }
+        }
+
+        // Hit spikes for pogo
+        if (!pogoTriggered) {
+          const startCol = Math.floor(hitbox.x / TILE_SIZE);
+          const endCol = Math.floor((hitbox.x + hitbox.w - 1) / TILE_SIZE);
+          const startRow = Math.floor(hitbox.y / TILE_SIZE);
+          const endRow = Math.floor((hitbox.y + hitbox.h - 1) / TILE_SIZE);
+
+          for (let r = startRow; r <= endRow; r++) {
+            for (let c = startCol; c <= endCol; c++) {
+              if (isSpike(getTile(c, r))) {
+                pogoTriggered = true;
+                break;
+              }
+            }
+            if (pogoTriggered) break;
+          }
+        }
+
+        if (pogoTriggered) {
+          player.vy = POGO_BOUNCE;
+          player.justPogoed = true;
+          // Small invuln so you don't eat contact damage immediately
+          if (player.invTime < 0.15) {
+            player.invTime = 0.15;
+          }
+          playSound(sounds.jump);
+        }
+      }
+
+      // --- SPIKE DAMAGE ------------------------------------------------------
+      function applySpikeDamage() {
+        if (player.health <= 0) return;
+        if (player.invTime > 0) return;
+        if (player.justPogoed) return; // skip immediate spike damage after pogo
+
+        const left = Math.floor(player.x / TILE_SIZE);
+        const right = Math.floor((player.x + player.w - 1) / TILE_SIZE);
+        const top = Math.floor(player.y / TILE_SIZE);
+        const bottom = Math.floor((player.y + player.h - 1) / TILE_SIZE);
+
+        for (let r = top; r <= bottom; r++) {
+          for (let c = left; c <= right; c++) {
+            if (isSpike(getTile(c, r))) {
+              player.health -= 1;
+              player.invTime = 1.0;
+              player.vy = -10;
+              playSound(sounds.hit);
+              return;
+            }
+          }
+        }
+      }
+
+      // --- DRAWING -----------------------------------------------------------
+      function drawTiles() {
+        for (let r = 0; r < WORLD_ROWS; r++) {
+          for (let c = 0; c < WORLD_COLS; c++) {
+            if (level[r][c] !== TILE_EMPTY) {
+              const x = c * TILE_SIZE - camX;
+              const y = r * TILE_SIZE - camY;
+              if (x + TILE_SIZE < 0 || x > BASE_WIDTH) continue;
+              if (y + TILE_SIZE < 0 || y > BASE_HEIGHT) continue;
+              drawTile(c, r, x, y);
+            }
+          }
+        }
+      }
+
+      function drawEnemies() {
+        for (const e of enemies) {
+          if (e.health <= 0) continue;
+
+          const sx = e.x - camX;
+          const sy = e.y - camY;
+          if (sx + e.w < 0 || sx > BASE_WIDTH) continue;
+          if (sy + e.h < 0 || sy > BASE_HEIGHT) continue;
+
+          ctx.save();
+          ctx.translate(Math.floor(sx + e.w / 2), Math.floor(sy + e.h / 2));
+          ctx.scale(e.facing, 1);
+
+          if (e.invTime > 0 && Math.floor(e.invTime * 20) % 2 === 0) {
+            ctx.globalAlpha = 0.4;
+          }
+
+          ctx.fillStyle = "#7f4cff";
+          ctx.fillRect(-e.w / 2, -e.h / 2, e.w, e.h);
+
+          ctx.fillStyle = "#000";
+          ctx.fillRect(-e.w / 6, -e.h / 4, e.w / 8, e.h / 8);
+          ctx.fillRect(e.w / 10, -e.h / 4, e.w / 8, e.h / 8);
+
+          ctx.restore();
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      function drawUI() {
+        const heartSize = 18;
+        const barX = 20;
+        const barY = 20;
+
+        for (let i = 0; i < player.maxHealth; i++) {
+          ctx.strokeStyle = "#444";
+          ctx.strokeRect(
+            barX + i * (heartSize + 4),
+            barY,
+            heartSize,
+            heartSize
+          );
+          if (i < player.health) {
+            ctx.fillStyle = "#ff4b61";
+            ctx.fillRect(
+              barX + i * (heartSize + 4) + 2,
+              barY + 2,
+              heartSize - 4,
+              heartSize - 4
+            );
+          }
+        }
+
+        ctx.fillStyle = "#fff";
+        ctx.font = "14px monospace";
+        ctx.textBaseline = "bottom";
+        ctx.textAlign = "left";
+        ctx.fillText(
+          "Move: ← → / A,D   Jump: Space/W/↑   Attack: J/Z   Down Pogo: ↓/S + Attack in air",
+          20,
+          BASE_HEIGHT - 20
+        );
+
+        if (player.health <= 0) {
+          ctx.fillStyle = "rgba(0, 0, 0, 0.5)";
+          ctx.fillRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+
+          ctx.fillStyle = "#fff";
+          ctx.font = "32px monospace";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("You fell...", BASE_WIDTH / 2, BASE_HEIGHT / 2 - 10);
+
+          ctx.font = "18px monospace";
+          ctx.fillText(
+            "Reload the page to restart",
+            BASE_WIDTH / 2,
+            BASE_HEIGHT / 2 + 25
+          );
+
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+        }
+      }
+
+      // --- GAME LOOP ---------------------------------------------------------
+      let lastTime = performance.now();
+      function loop(now) {
+        const dt = (now - lastTime) / 1000;
+        lastTime = now;
+
+        updatePlayer(dt);
+        updateEnemies(dt);
+        processAttacks();
+        applySpikeDamage();
+        updateCamera();
+
+        ctx.fillStyle = "#050816";
+        ctx.fillRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+
+        drawTiles();
+        drawEnemies();
+        drawPlayer();
+        drawUI();
+
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
